@@ -9,8 +9,6 @@ WORKDIR /app
 
 # On copie d'abord le pom pour profiter du cache des dependances
 COPY pom.xml .
-RUN mvn -B dependency:go-offline
-
 COPY src ./src
 RUN mvn -B clean package
 

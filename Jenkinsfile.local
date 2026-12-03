@@ -1,0 +1,93 @@
+// ==================================================================
+// TP2 - Pipeline Jenkins as Code (variante locale, sans GitHub)
+//
+// Le checkout est fait par Jenkins lui-meme ("Pipeline script from SCM"),
+// donc ce Jenkinsfile ne contient pas d'etape "git".
+// L'image est poussee sur le registry local (port 4000) au lieu de
+// Docker Hub, pour que la chaine soit entierement reproductible hors ligne.
+// ==================================================================
+
+pipeline {
+    agent any
+
+    tools {
+        maven 'Maven3'
+    }
+
+    environment {
+        IMAGE_NAME = "localhost:4000/triangle"
+        IMAGE_TAG  = "${env.BUILD_NUMBER}"
+    }
+
+    stages {
+
+        // ---------- 1. Compilation ----------
+        stage('Compile') {
+            steps {
+                echo 'Compilation de l application avec Maven'
+                sh 'mvn -B clean compile'
+            }
+        }
+
+        // ---------- 2. Tests unitaires ----------
+        stage('Unit Test Execution') {
+            steps {
+                echo 'Execution des tests unitaires'
+                sh 'mvn -B test'
+            }
+            post {
+                always {
+                    junit 'target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        // ---------- 3. Packaging ----------
+        stage('Package') {
+            steps {
+                sh 'mvn -B package -DskipTests'
+                archiveArtifacts artifacts: 'target/*.jar', fingerprint: true
+            }
+        }
+
+        // ---------- 4. Build de l image Docker ----------
+        stage('Build the docker image') {
+            steps {
+                echo "Construction de l image ${IMAGE_NAME}:${IMAGE_TAG}"
+                sh "docker build -t ${IMAGE_NAME}:${IMAGE_TAG} -t ${IMAGE_NAME}:latest ."
+            }
+        }
+
+        // ---------- 5. Push vers le registry local ----------
+        stage('Push to registry') {
+            steps {
+                sh "docker push ${IMAGE_NAME}:${IMAGE_TAG}"
+                sh "docker push ${IMAGE_NAME}:latest"
+            }
+        }
+
+        // ---------- 6. Smoke test ----------
+        stage('Smoke test') {
+            steps {
+                echo 'Verification que l image demarre correctement'
+                sh "docker run --rm ${IMAGE_NAME}:${IMAGE_TAG} 3 4 5 | tee smoke-test.log"
+                sh 'grep -q "scalene" smoke-test.log'
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Build #${env.BUILD_NUMBER} : SUCCES - image ${IMAGE_NAME}:${IMAGE_TAG} publiee"
+        }
+        failure {
+            echo "Build #${env.BUILD_NUMBER} : ECHEC - consulter la console"
+        }
+        always {
+            // On ne fait PAS 'docker image prune' ici : cela supprimerait le cache
+            // de build et forcerait le telechargement complet des dependances
+            // Maven a chaque build (15 min au lieu de 1 min).
+            echo 'Build termine'
+        }
+    }
+}

@@ -1,0 +1,167 @@
+// ==================================================================
+// TP2 - Pipeline Jenkins as Code
+// Chaine complete : tests -> qualite -> artefact -> image -> deploiement
+//
+//  1. Compile
+//  2. Unit Test + couverture JaCoCo
+//  3. Analyse SonarQube          (qualite du code)
+//  4. Quality Gate SonarQube     (blocage si le seuil n'est pas atteint)
+//  5. Package
+//  6. Publication sur Nexus      (depot d'artefacts)
+//  7. Build de l'image Docker
+//  8. Push vers le registry local
+//  9. Smoke test
+// ==================================================================
+
+pipeline {
+    agent any
+
+    tools {
+        maven 'Maven3'
+    }
+
+    environment {
+        IMAGE_NAME    = "localhost:4000/triangle"
+        IMAGE_TAG     = "${env.BUILD_NUMBER}"
+        SONAR_HOST    = "http://sonarqube:9000"
+        NEXUS_URL     = "http://nexus:8081"
+    }
+
+    stages {
+
+        // ---------- 1. Compilation ----------
+        stage('Compile') {
+            steps {
+                echo 'Compilation de l application avec Maven'
+                sh 'mvn -B clean compile'
+            }
+        }
+
+        // ---------- 2. Tests unitaires + couverture ----------
+        stage('Unit Test Execution') {
+            steps {
+                echo 'Execution des tests unitaires et mesure de la couverture'
+                sh 'mvn -B test'
+            }
+            post {
+                always {
+                    junit 'target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        // ---------- 3. Analyse de qualite SonarQube ----------
+        stage('SonarQube Analysis') {
+            steps {
+                echo 'Analyse statique du code par SonarQube'
+                withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
+                    sh '''
+                        mvn -B sonar:sonar \
+                          -Dsonar.host.url=${SONAR_HOST} \
+                          -Dsonar.login=${SONAR_TOKEN} \
+                          -Dsonar.projectKey=mg.eni:triangle \
+                          -Dsonar.projectName="TP2 - Application Triangle" \
+                          -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+                    '''
+                }
+            }
+        }
+
+        // ---------- 4. Quality Gate ----------
+        stage('Quality Gate') {
+            steps {
+                echo 'Attente du verdict SonarQube (Quality Gate)'
+                withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
+                    sh '''
+                        echo "Attente de la fin du traitement cote SonarQube..."
+                        for i in $(seq 1 30); do
+                          STATUS=$(curl -s -u "${SONAR_TOKEN}:" \
+                            "${SONAR_HOST}/api/qualitygates/project_status?projectKey=mg.eni:triangle" \
+                            | sed -n 's/.*"status":"\\([A-Z]*\\)".*/\\1/p')
+                          echo "  statut = ${STATUS}"
+                          if [ "$STATUS" = "OK" ]; then
+                            echo "Quality Gate PASSEE"
+                            exit 0
+                          fi
+                          if [ "$STATUS" = "ERROR" ]; then
+                            echo "Quality Gate EN ECHEC - voir le tableau de bord SonarQube"
+                            exit 1
+                          fi
+                          sleep 5
+                        done
+                        echo "Delai depasse"
+                        exit 1
+                    '''
+                }
+            }
+        }
+
+        // ---------- 5. Packaging ----------
+        stage('Package') {
+            steps {
+                sh 'mvn -B package -DskipTests'
+                archiveArtifacts artifacts: 'target/*.jar', fingerprint: true
+            }
+        }
+
+        // ---------- 6. Publication de l'artefact sur Nexus ----------
+        stage('Publish to Nexus') {
+            steps {
+                echo 'Publication du jar dans le depot Nexus'
+                withCredentials([usernamePassword(
+                        credentialsId: 'nexus-creds',
+                        usernameVariable: 'NEXUS_USER',
+                        passwordVariable: 'NEXUS_PASS')]) {
+                    sh '''
+                        mvn -B deploy -DskipTests \
+                          -DaltDeploymentRepository=nexus-releases::default::${NEXUS_URL}/repository/maven-releases/ \
+                          -Dnexus.user=${NEXUS_USER} \
+                          -Dnexus.pass=${NEXUS_PASS}
+                    '''
+                }
+            }
+        }
+
+        // ---------- 7. Image Docker ----------
+        stage('Build the docker image') {
+            steps {
+                echo "Construction de l image ${IMAGE_NAME}:${IMAGE_TAG}"
+                sh "docker build -t ${IMAGE_NAME}:${IMAGE_TAG} -t ${IMAGE_NAME}:latest ."
+            }
+        }
+
+        // ---------- 8. Push vers le registry ----------
+        stage('Push to registry') {
+            steps {
+                sh "docker push ${IMAGE_NAME}:${IMAGE_TAG}"
+                sh "docker push ${IMAGE_NAME}:latest"
+            }
+        }
+
+        // ---------- 9. Smoke test ----------
+        stage('Smoke test') {
+            steps {
+                echo 'Verification que l image demarre correctement'
+                sh "docker run --rm ${IMAGE_NAME}:${IMAGE_TAG} 3 4 5 | tee smoke-test.log"
+                sh 'grep -q "scalene" smoke-test.log'
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Build #${env.BUILD_NUMBER} : SUCCES"
+            echo "  Image     : ${IMAGE_NAME}:${IMAGE_TAG}"
+            echo "  Artefact  : ${NEXUS_URL}/repository/maven-releases/mg/eni/triangle/"
+            echo "  Qualite   : ${SONAR_HOST}/dashboard?id=mg.eni:triangle"
+        }
+        failure {
+            echo "Build #${env.BUILD_NUMBER} : ECHEC - consulter la console"
+        }
+        always {
+            // On ne fait PAS 'docker image prune' : cela supprimerait le cache
+            // de build et forcerait un retelechargement complet des dependances.
+            echo 'Build termine'
+        }
+    }
+}
