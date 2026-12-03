@@ -34,7 +34,8 @@ pipeline {
         stage('git checkout') {
             steps {
                 git credentialsId: 'git_credentials',
-                    url: 'https://github.com/RTcello/triangle.git'
+                    url: 'https://github.com/RTcello/triangle.git',
+                    branch: 'main'
             }
         }
 
